@@ -16,454 +16,127 @@ jobs:
           gradle-version: '8.7'
       - name: Buat proyek
         run: |
-          mkdir -p app/src/main/java/com/example/tvremote
-          cat > settings.gradle.kts <<'EOF_FILE'
-          pluginManagement {
-              repositories {
-                  google()
-                  mavenCentral()
-                  gradlePluginPortal()
-              }
-          }
-          dependencyResolutionManagement {
-              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
-              repositories {
-                  google()
-                  mavenCentral()
-              }
-          }
-          rootProject.name = "TvRemote"
-          include(":app")
-          EOF_FILE
-          cat > build.gradle.kts <<'EOF_FILE'
-          plugins {
-              id("com.android.application") version "8.5.2" apply false
-              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
-          }
-          EOF_FILE
-          cat > gradle.properties <<'EOF_FILE'
-          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
-          android.nonTransitiveRClass=true
-          EOF_FILE
-          cat > app/build.gradle.kts <<'EOF_FILE'
-          plugins {
-              id("com.android.application")
-              id("org.jetbrains.kotlin.android")
-          }
-
-          android {
-              namespace = "com.example.tvremote"
-              compileSdk = 34
-
-              defaultConfig {
-                  applicationId = "com.example.tvremote"
-                  minSdk = 24
-                  targetSdk = 34
-                  versionCode = 1
-                  versionName = "1.0"
-              }
-
-              compileOptions {
-                  sourceCompatibility = JavaVersion.VERSION_17
-                  targetCompatibility = JavaVersion.VERSION_17
-              }
-              kotlinOptions {
-                  jvmTarget = "17"
-              }
-              packaging {
-                  resources {
-                      excludes += "META-INF/versions/**"
-                      excludes += "META-INF/{AL2.0,LGPL2.1}"
-                  }
-              }
-          }
-
-          dependencies {
-              // Untuk membuat sertifikat klien self-signed (dibutuhkan protokol pairing TV)
-              implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")
-              implementation("org.bouncycastle:bcpkix-jdk18on:1.78.1")
-          }
-          EOF_FILE
-          cat > app/src/main/AndroidManifest.xml <<'EOF_FILE'
-          <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-
-              <uses-permission android:name="android.permission.INTERNET" />
-              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-
-              <application
-                  android:allowBackup="true"
-                  android:label="Remot TV"
-                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
-                  <activity
-                      android:name=".MainActivity"
-                      android:exported="true"
-                      android:screenOrientation="portrait">
-                      <intent-filter>
-                          <action android:name="android.intent.action.MAIN" />
-                          <category android:name="android.intent.category.LAUNCHER" />
-                      </intent-filter>
-                  </activity>
-              </application>
-          </manifest>
-          EOF_FILE
-          cat > app/src/main/java/com/example/tvremote/TvProtocol.kt <<'EOF_FILE'
-          package com.example.tvremote
-
-          import android.annotation.SuppressLint
-          import android.content.Context
-          import org.bouncycastle.asn1.x500.X500Name
-          import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter
-          import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder
-          import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
-          import java.io.ByteArrayOutputStream
-          import java.io.DataInputStream
-          import java.io.EOFException
-          import java.io.File
-          import java.io.IOException
-          import java.io.InputStream
-          import java.io.OutputStream
-          import java.math.BigInteger
-          import java.net.InetSocketAddress
-          import java.security.KeyPairGenerator
-          import java.security.KeyStore
-          import java.security.MessageDigest
-          import java.security.cert.Certificate
-          import java.security.cert.X509Certificate
-          import java.security.interfaces.RSAPublicKey
-          import java.util.Date
-          import javax.net.ssl.KeyManagerFactory
-          import javax.net.ssl.SSLContext
-          import javax.net.ssl.SSLSocket
-          import javax.net.ssl.SSLSocketFactory
-          import javax.net.ssl.X509TrustManager
-          import kotlin.concurrent.thread
-
-          /** Penyandi/pembaca protobuf minimal (cukup untuk protokol Android TV Remote v2). */
-          object Proto {
-              class F(val no: Int, val num: Long, val data: ByteArray)
-
-              private fun varint(value: Long): ByteArray {
-                  val o = ByteArrayOutputStream()
-                  var v = value
-                  while ((v and 0x7FL.inv()) != 0L) {
-                      o.write(((v and 0x7F) or 0x80).toInt())
-                      v = v ushr 7
-                  }
-                  o.write(v.toInt())
-                  return o.toByteArray()
-              }
-
-              fun int(field: Int, v: Long): ByteArray = varint((field shl 3).toLong()) + varint(v)
-              fun int(field: Int, v: Int): ByteArray = int(field, v.toLong())
-              fun bytes(field: Int, b: ByteArray): ByteArray =
-                  varint(((field shl 3) or 2).toLong()) + varint(b.size.toLong()) + b
-
-              fun str(field: Int, s: String): ByteArray = bytes(field, s.toByteArray())
-              fun cat(vararg p: ByteArray): ByteArray {
-                  val o = ByteArrayOutputStream()
-                  p.forEach { o.write(it) }
-                  return o.toByteArray()
-              }
-
-              fun parse(buf: ByteArray): List<F> {
-                  val r = ArrayList<F>()
-                  var i = 0
-                  fun vi(): Long {
-                      var s = 0
-                      var v = 0L
-                      var b: Int
-                      do {
-                          b = buf[i++].toInt() and 0xFF
-                          v = v or ((b and 0x7F).toLong() shl s)
-                          s += 7
-                      } while ((b and 0x80) != 0)
-                      return v
-                  }
-                  while (i < buf.size) {
-                      val t = vi().toInt()
-                      val no = t ushr 3
-                      when (t and 7) {
-                          0 -> r.add(F(no, vi(), ByteArray(0)))
-                          2 -> {
-                              val l = vi().toInt()
-                              r.add(F(no, 0, buf.copyOfRange(i, i + l)))
-                              i += l
-                          }
-                          1 -> i += 8
-                          5 -> i += 4
-                          else -> throw IOException("Format pesan tidak dikenal")
-                      }
-                  }
-                  return r
-              }
-          }
-
-          /** Setiap pesan diawali panjangnya (varint). */
-          object Frame {
-              fun write(out: OutputStream, msg: ByteArray) {
-                  val b = ByteArrayOutputStream()
-                  var v = msg.size
-                  while (v > 0x7F) {
-                      b.write((v and 0x7F) or 0x80)
-                      v = v ushr 7
-                  }
-                  b.write(v)
-                  b.write(msg)
-                  out.write(b.toByteArray())
-                  out.flush()
-              }
-
-              fun read(inp: InputStream): ByteArray {
-                  var shift = 0
-                  var len = 0
-                  var b: Int
-                  do {
-                      b = inp.read()
-                      if (b < 0) throw EOFException()
-                      len = len or ((b and 0x7F) shl shift)
-                      shift += 7
-                  } while ((b and 0x80) != 0)
-                  val buf = ByteArray(len)
-                  DataInputStream(inp).readFully(buf)
-                  return buf
-              }
-          }
-
-          /** Sertifikat klien self-signed yang disimpan di HP; dipakai untuk pairing & koneksi. */
-          object Identity {
-              private const val ALIAS = "client"
-              private val PASS = "tvremote".toCharArray()
-
-              fun keyStore(ctx: Context): KeyStore {
-                  val file = File(ctx.filesDir, "client.p12")
-                  val ks = KeyStore.getInstance("PKCS12")
-                  if (file.exists()) {
-                      file.inputStream().use { ks.load(it, PASS) }
-                      return ks
-                  }
-                  val kp = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
-                  val name = X500Name("CN=remot-tv")
-                  val now = System.currentTimeMillis()
-                  val holder = JcaX509v3CertificateBuilder(
-                      name, BigInteger.valueOf(now), Date(now - 86_400_000L),
-                      Date(now + 20L * 365 * 86_400_000L), name, kp.public
-                  ).build(JcaContentSignerBuilder("SHA256withRSA").build(kp.private))
-                  val cert = JcaX509CertificateConverter().getCertificate(holder)
-                  ks.load(null, null)
-                  ks.setKeyEntry(ALIAS, kp.private, PASS, arrayOf<Certificate>(cert))
-                  file.outputStream().use { ks.store(it, PASS) }
-                  return ks
-              }
-
-              fun clientCert(ks: KeyStore): Certificate = ks.getCertificate(ALIAS)
-
-              fun reset(ctx: Context) {
-                  File(ctx.filesDir, "client.p12").delete()
-              }
-
-              @SuppressLint("CustomX509TrustManager", "TrustAllX509TrustManager")
-              fun socketFactory(ks: KeyStore): SSLSocketFactory {
-                  val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
-                  kmf.init(ks, PASS)
-                  // Sertifikat TV juga self-signed, jadi tidak diverifikasi lewat CA.
-                  val trustAll = object : X509TrustManager {
-                      override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
-                      override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
-                      override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
-                  }
-                  val c = SSLContext.getInstance("TLS")
-                  c.init(kmf.keyManagers, arrayOf(trustAll), null)
-                  return c.socketFactory
-              }
-          }
-
-          /** Pairing (port 6467): TV menampilkan kode 6 karakter, kita kirim balik hash-nya. */
-          class PairingSession(private val ks: KeyStore) {
-              private lateinit var socket: SSLSocket
-              private lateinit var serverCert: Certificate
-
-              private fun outer(payload: ByteArray) = Proto.cat(Proto.int(1, 2), Proto.int(2, 200), payload)
-              private fun send(payload: ByteArray) = Frame.write(socket.outputStream, outer(payload))
-
-              private fun expect(field: Int) {
-                  val f = Proto.parse(Frame.read(socket.inputStream))
-                  val status = f.firstOrNull { it.no == 2 }?.num ?: 200L
-                  if (status != 200L) throw IOException("TV menolak pairing (status $status)")
-                  if (f.none { it.no == field }) throw IOException("Respons pairing tidak terduga")
-              }
-
-              /** Berjalan sampai TV menampilkan kode di layar. */
-              fun start(host: String) {
-                  val s = Identity.socketFactory(ks).createSocket() as SSLSocket
-                  s.connect(InetSocketAddress(host, 6467), 5000)
-                  s.soTimeout = 20000
-                  s.startHandshake()
-                  socket = s
-                  serverCert = s.session.peerCertificates[0]
-
-                  send(Proto.bytes(10, Proto.cat(Proto.str(1, "androidtv-remote"), Proto.str(2, "Remot HP"))))
-                  expect(11)
-
-                  val enc = Proto.cat(Proto.int(1, 3), Proto.int(2, 6)) // HEXADECIMAL, 6 simbol
-                  send(Proto.bytes(20, Proto.cat(Proto.bytes(1, enc), Proto.bytes(2, enc), Proto.int(3, 1))))
-                  expect(20)
-
-                  send(Proto.bytes(30, Proto.cat(Proto.bytes(1, enc), Proto.int(2, 1))))
-                  expect(31)
-                  s.soTimeout = 0
-              }
-
-              fun finish(code: String) {
-                  val c = code.trim()
-                  if (c.length != 6 || !c.all { it.isDigit() || it.lowercaseChar() in 'a'..'f' })
-                      throw IOException("Kode harus 6 karakter (0-9, A-F)")
-                  val cb = c.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
-
-                  val (cm, ce) = modExp(Identity.clientCert(ks))
-                  val (sm, se) = modExp(serverCert)
-                  val md = MessageDigest.getInstance("SHA-256")
-                  md.update(cm); md.update(ce); md.update(sm); md.update(se)
-                  md.update(cb.copyOfRange(1, cb.size))
-                  val hash = md.digest()
-                  if (hash[0] != cb[0]) throw IOException("Kode salah, coba lagi")
-
-                  send(Proto.bytes(40, Proto.bytes(1, hash)))
-                  expect(41)
-                  close()
-              }
-
-              fun close() {
-                  try { socket.close() } catch (_: Exception) {}
-              }
-
-              private fun modExp(cert: Certificate): Pair<ByteArray, ByteArray> {
-                  val k = cert.publicKey as RSAPublicKey
-                  return strip(k.modulus.toByteArray()) to strip(k.publicExponent.toByteArray())
-              }
-
-              private fun strip(b: ByteArray) =
-                  if (b.size > 1 && b[0] == 0.toByte()) b.copyOfRange(1, b.size) else b
-          }
-
-          /** Koneksi remot (port 6466): kirim tombol, jawab ping dari TV. */
-          class RemoteLink(private val ks: KeyStore, private val host: String, private val onClosed: () -> Unit) {
-              private lateinit var socket: SSLSocket
-              private val lock = Any()
-
-              fun connect() {
-                  val s = Identity.socketFactory(ks).createSocket() as SSLSocket
-                  s.connect(InetSocketAddress(host, 6466), 5000)
-                  s.startHandshake()
-                  socket = s
-                  thread(isDaemon = true) {
-                      try {
-                          while (true) handle(Proto.parse(Frame.read(s.inputStream)))
-                      } catch (_: Exception) {
-                      } finally {
-                          close()
-                          onClosed()
-                      }
-                  }
-              }
-
-              private fun handle(f: List<Proto.F>) {
-                  for (m in f) when (m.no) {
-                      1 -> write(
-                          Proto.bytes(
-                              1, Proto.cat(
-                                  Proto.int(1, 622),
-                                  Proto.bytes(
-                                      2, Proto.cat(
-                                          Proto.str(1, "Pixel"), Proto.str(2, "Google"), Proto.int(3, 1),
-                                          Proto.str(4, "1"), Proto.str(5, "androidtv-remote"), Proto.str(6, "1.0.0")
-                                      )
-                                  )
-                              )
-                          )
-                      )
-                      2 -> write(Proto.bytes(2, Proto.int(1, 622)))
-                      8 -> {
-                          val v = Proto.parse(m.data).firstOrNull { it.no == 1 }?.num ?: 0L
-                          write(Proto.bytes(9, Proto.int(1, v)))
-                      }
-                  }
-              }
-
-              private fun write(msg: ByteArray) = synchronized(lock) { Frame.write(socket.outputStream, msg) }
-
-              /** keyCode = nilai KeyEvent Android, mis. 19 = DPAD_UP. */
-              fun key(keyCode: Int) {
-                  write(Proto.bytes(10, Proto.cat(Proto.int(1, keyCode), Proto.int(2, 3))))
-              }
-
-              fun close() {
-                  try { socket.close() } catch (_: Exception) {}
-              }
-          }
-          EOF_FILE
-          cat > app/src/main/java/com/example/tvremote/MainActivity.kt <<'EOF_FILE'
-          package com.example.tvremote
-
-          import android.app.Activity
-          import android.app.AlertDialog
-          import android.graphics.Color
-          import android.graphics.drawable.GradientDrawable
-          import android.os.Bundle
-          import android.text.InputType
-          import android.text.method.DigitsKeyListener
-          import android.view.Gravity
-          import android.view.HapticFeedbackConstants
-          import android.view.View
-          import android.widget.Button
-          import android.widget.EditText
-          import android.widget.GridLayout
-          import android.widget.LinearLayout
-          import android.widget.TextView
-          import android.widget.Toast
-          import java.util.concurrent.Executors
-
-          class MainActivity : Activity() {
-              private val io = Executors.newSingleThreadExecutor()
-              private var link: RemoteLink? = null
-              private lateinit var status: TextView
-              private lateinit var ipField: EditText
-              private val prefs by lazy { getSharedPreferences("tv", MODE_PRIVATE) }
-
-              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
-
-              override fun onCreate(savedInstanceState: Bundle?) {
-                  super.onCreate(savedInstanceState)
-
-                  val root = LinearLayout(this).apply {
-                      orientation = LinearLayout.VERTICAL
-                      setPadding(dp(20), dp(24), dp(20), dp(20))
-                      setBackgroundColor(Color.parseColor("#14161A"))
-                  }
-
-                  ipField = EditText(this).apply {
-                      hint = "IP TV, mis. 192.168.43.100"
-                      setHintTextColor(Color.GRAY)
-                      setTextColor(Color.WHITE)
-                      inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
-                      keyListener = DigitsKeyListener.getInstance("0123456789.")
-                      setText(prefs.getString("ip", ""))
-                  }
-                  root.addView(ipField)
-
-                  val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                  row.addView(plain("Sambungkan") { connect(false) }, LinearLayout.LayoutParams(0, -2, 1f))
-                  row.addView(plain("Pair ulang") { connect(true) }, LinearLayout.LayoutParams(0, -2, 1f))
-                  root.addView(row)
-
-                  status = TextView(this).apply {
-                      text = "Belum terhubung"
-                      setTextColor(Color.LTGRAY)
-                      gravity = Gravity.CENTER
-                      setPadding(0, dp(10), 0, dp(10))
-                  }
-                  root.addView(status)
-
-                  // D-pad
-                  val pad = GridLayout(this).apply { columnCount = 3; rowCount = 3 }
-                  fun cell(v: View, r: I
+          base64 -d <<'EOF_B64' | tar xz
+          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
+          Xrx48eLl7ckfuEn8yAB4AAA=
+          EOF_B64
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remot-tv-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
